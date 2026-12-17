@@ -1,5 +1,5 @@
-const STATIC_CACHE = 'dosecerta-static-v4';
-const RUNTIME_CACHE = 'dosecerta-runtime-v4';
+const STATIC_CACHE = 'dosecerta-static-v5';
+const RUNTIME_CACHE = 'dosecerta-runtime-v5';
 
 const LOCAL_ASSETS = [
     './',
@@ -18,6 +18,7 @@ const REMOTE_ASSETS = [
     'https://unpkg.com/jspdf-autotable@3.8.4/dist/jspdf.plugin.autotable.min.js',
     'https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js',
     'https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js',
+    'https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js',
     'https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400;14..32,600;14..32,700;14..32,800;14..32,900&display=swap'
 ];
 

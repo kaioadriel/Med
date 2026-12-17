@@ -8,13 +8,13 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="theme-color" content="#1e293b">
     
-    <meta name="description" content="DoseCerta - controle local de medicamentos, doses, compras, estoque e validades.">
+    <meta name="description" content="DoseCerta - controle de medicamentos, doses, compras, estoque e validades.">
     <link rel="manifest" href="./manifest.json">
     <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
     <link rel="apple-touch-icon" href="./icon-192.png">
     <meta name="msapplication-TileImage" content="./icon-192.png">
     
-    <title>DoseCerta - Gestão Local</title>
+    <title>DoseCerta - Gestão de Medicamentos</title>
     
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
@@ -26,6 +26,7 @@
 
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
 
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400;14..32,600;14..32,700;14..32,800;14..32,900&display=swap');
@@ -107,70 +108,71 @@
     <script type="text/babel">
         const { useState, useEffect, useMemo, useRef } = React;
         const APP_ICON_URL = './icon-512.png';
-        const AUTO_BACKUP_FILE_NAME = 'backup-dosecerta-automatico.json';
-        const BACKUP_SETTINGS_DB_NAME = 'dosecerta-backup-settings';
-        const BACKUP_SETTINGS_STORE_NAME = 'settings';
 
-        const openBackupSettingsDb = () => new Promise((resolve, reject) => {
-            if (!('indexedDB' in window)) {
-                reject(new Error('IndexedDB indisponível.'));
-                return;
-            }
-            const request = window.indexedDB.open(BACKUP_SETTINGS_DB_NAME, 1);
-            request.onupgradeneeded = () => {
-                const db = request.result;
-                if (!db.objectStoreNames.contains(BACKUP_SETTINGS_STORE_NAME)) {
-                    db.createObjectStore(BACKUP_SETTINGS_STORE_NAME);
+        // --- Leitura única dos dados antigos (localStorage / IndexedDB) apenas para migrar ao Firebase ---
+        const readLegacyInternalBackup = async (key) => {
+            try {
+                if (!('indexedDB' in window)) return null;
+                const legacyDb = await new Promise((resolve, reject) => {
+                    const request = window.indexedDB.open('dosecerta-backup-settings', 1);
+                    request.onupgradeneeded = () => {
+                        const d = request.result;
+                        if (!d.objectStoreNames.contains('settings')) d.createObjectStore('settings');
+                    };
+                    request.onsuccess = () => resolve(request.result);
+                    request.onerror = () => reject(request.error);
+                });
+                try {
+                    if (!legacyDb.objectStoreNames.contains('settings')) return null;
+                    return await new Promise((resolve, reject) => {
+                        const request = legacyDb.transaction('settings', 'readonly').objectStore('settings').get(key);
+                        request.onsuccess = () => resolve(request.result || null);
+                        request.onerror = () => reject(request.error);
+                    });
+                } finally {
+                    legacyDb.close();
                 }
-            };
-            request.onsuccess = () => resolve(request.result);
-            request.onerror = () => reject(request.error || new Error('Não foi possível abrir as configurações de backup.'));
-        });
-
-        const readBackupSetting = async (key) => {
-            const db = await openBackupSettingsDb();
-            try {
-                return await new Promise((resolve, reject) => {
-                    const request = db.transaction(BACKUP_SETTINGS_STORE_NAME, 'readonly')
-                        .objectStore(BACKUP_SETTINGS_STORE_NAME)
-                        .get(key);
-                    request.onsuccess = () => resolve(request.result || null);
-                    request.onerror = () => reject(request.error || new Error('Não foi possível ler a pasta de backup.'));
-                });
-            } finally {
-                db.close();
+            } catch (err) {
+                return null;
             }
         };
 
-        const writeBackupSetting = async (key, value) => {
-            const db = await openBackupSettingsDb();
-            try {
-                await new Promise((resolve, reject) => {
-                    const transaction = db.transaction(BACKUP_SETTINGS_STORE_NAME, 'readwrite');
-                    transaction.objectStore(BACKUP_SETTINGS_STORE_NAME).put(value, key);
-                    transaction.oncomplete = () => resolve();
-                    transaction.onerror = () => reject(transaction.error || new Error('Não foi possível memorizar a pasta de backup.'));
-                    transaction.onabort = () => reject(transaction.error || new Error('A gravação da pasta foi cancelada.'));
-                });
-            } finally {
-                db.close();
+        const loadLegacyLocalData = async (uid) => {
+            const suffixes = [uid, 'guest'];
+            for (const suffix of suffixes) {
+                try {
+                    const raw = localStorage.getItem(`app_med_medications_${suffix}`);
+                    const meds = raw ? JSON.parse(raw) : null;
+                    if (Array.isArray(meds) && meds.length > 0) {
+                        const readJson = (key, fallback) => {
+                            try { const v = localStorage.getItem(`${key}_${suffix}`); return v ? JSON.parse(v) : fallback; } catch (e) { return fallback; }
+                        };
+                        return {
+                            medications: meds,
+                            inventoryList: readJson('app_med_inventory_list', []),
+                            agendaEndLimits: readJson('app_med_agenda_end_limits', {}),
+                            agendaDayCount: Number(localStorage.getItem(`app_med_agenda_day_count_${suffix}`)) || 90,
+                            activeMedicationId: Number(localStorage.getItem(`app_med_active_medication_id_${suffix}`)) || meds[0].id
+                        };
+                    }
+                } catch (err) { /* tenta a próxima fonte */ }
             }
+            for (const suffix of suffixes) {
+                const snapshot = await readLegacyInternalBackup(`automatic_internal_backup_${suffix}`);
+                const data = snapshot?.data;
+                if (data && Array.isArray(data.medications) && data.medications.length > 0) {
+                    return {
+                        medications: data.medications,
+                        inventoryList: Array.isArray(data.inventoryList) ? data.inventoryList : [],
+                        agendaEndLimits: data.agendaEndLimits && typeof data.agendaEndLimits === 'object' ? data.agendaEndLimits : {},
+                        agendaDayCount: Number(data.agendaDayCount) || 90,
+                        activeMedicationId: Number(data.activeMedicationId) || data.medications[0].id
+                    };
+                }
+            }
+            return null;
         };
 
-        const deleteBackupSetting = async (key) => {
-            const db = await openBackupSettingsDb();
-            try {
-                await new Promise((resolve, reject) => {
-                    const transaction = db.transaction(BACKUP_SETTINGS_STORE_NAME, 'readwrite');
-                    transaction.objectStore(BACKUP_SETTINGS_STORE_NAME).delete(key);
-                    transaction.oncomplete = () => resolve();
-                    transaction.onerror = () => reject(transaction.error || new Error('Não foi possível remover a pasta de backup.'));
-                    transaction.onabort = () => reject(transaction.error || new Error('A remoção da pasta foi cancelada.'));
-                });
-            } finally {
-                db.close();
-            }
-        };
 
 // --- Configuração do Firebase ---
 const firebaseConfig = {
@@ -183,6 +185,61 @@ const firebaseConfig = {
 };
 if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
 const auth = firebase.auth();
+const db = firebase.firestore();
+// Cache offline gerenciado pelo próprio Firestore: as alterações feitas sem internet são enviadas quando a conexão volta.
+db.enablePersistence({ synchronizeTabs: true }).catch(err => console.warn('Cache offline do Firestore indisponível:', err?.code || err));
+
+const cloudDocs = (uid) => ({
+    meds: db.collection('users').doc(uid).collection('medications'),
+    settings: db.collection('users').doc(uid).collection('data').doc('settings')
+});
+const cleanForFirestore = (value) => JSON.parse(JSON.stringify(value));
+const stableStringify = (value) => JSON.stringify(value, (key, val) => (
+    val && typeof val === 'object' && !Array.isArray(val)
+        ? Object.keys(val).sort().reduce((acc, k) => { acc[k] = val[k]; return acc; }, {})
+        : val
+));
+const buildSettings = (inventoryList, agendaEndLimits, agendaDayCount, activeMedicationId) => cleanForFirestore({
+    inventoryList, agendaEndLimits, agendaDayCount, activeMedicationId
+});
+
+// Grava apenas o que mudou: um documento por medicamento + um documento de configurações
+const persistToCloud = async (uid, lastSavedRef, medications, settings) => {
+    const refs = cloudDocs(uid);
+    const last = lastSavedRef.current;
+    const batch = db.batch();
+    const nextMeds = {};
+    let operations = 0;
+
+    medications.forEach(med => {
+        const json = stableStringify(med);
+        nextMeds[String(med.id)] = json;
+        if (last.meds[String(med.id)] !== json) {
+            batch.set(refs.meds.doc(String(med.id)), { ...cleanForFirestore(med), updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+            operations++;
+        }
+    });
+    Object.keys(last.meds).forEach(id => {
+        if (!(id in nextMeds)) {
+            batch.delete(refs.meds.doc(id));
+            operations++;
+        }
+    });
+    const settingsJson = stableStringify(settings);
+    if (last.settings !== settingsJson) {
+        batch.set(refs.settings, { ...settings, updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+        operations++;
+    }
+    if (!operations) return;
+
+    lastSavedRef.current = { meds: nextMeds, settings: settingsJson };
+    try {
+        await batch.commit();
+    } catch (err) {
+        lastSavedRef.current = last;
+        throw err;
+    }
+};
 
 
         // --- Autenticação Firebase restaurada para uso online ---
@@ -255,61 +312,29 @@ const auth = firebase.auth();
                     replenishments: []
                 }
             ];
-            const guestCacheSuffix = 'guest';
-            const scopedKey = (baseKey, uid = null) => `${baseKey}_${uid || guestCacheSuffix}`;
-            const readScopedJSON = (baseKey, fallback, uid = null) => {
-                try {
-                    const raw = localStorage.getItem(scopedKey(baseKey, uid));
-                    if (!raw) return typeof fallback === 'function' ? fallback() : fallback;
-                    return JSON.parse(raw);
-                } catch (err) {
-                    console.error('Erro ao ler cache local:', baseKey, err);
-                    return typeof fallback === 'function' ? fallback() : fallback;
-                }
-            };
-            const writeScopedJSON = (baseKey, value, uid = null) => {
-                try {
-                    localStorage.setItem(scopedKey(baseKey, uid), JSON.stringify(value));
-                } catch (err) {
-                    console.error('Erro ao salvar cache local:', baseKey, err);
-                }
-            };
-            const readScopedText = (baseKey, fallback = '', uid = null) => {
-                const value = localStorage.getItem(scopedKey(baseKey, uid));
-                return value === null ? fallback : value;
-            };
-            const writeScopedText = (baseKey, value, uid = null) => {
-                try {
-                    localStorage.setItem(scopedKey(baseKey, uid), String(value));
-                } catch (err) {
-                    console.error('Erro ao salvar cache local:', baseKey, err);
-                }
-            };
 
             // --- ESTADOS ---
             const [user, setUser] = useState(null);
-            const [localDataReady, setLocalDataReady] = useState(false);
+            const [cloudReady, setCloudReady] = useState(false);
+            const [slowLoad, setSlowLoad] = useState(false);
+            const [isOnline, setIsOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine);
+            const [syncState, setSyncState] = useState('saved');
+            const [pendingMigrationToast, setPendingMigrationToast] = useState(false);
             const [authLoading, setAuthLoading] = useState(true);
             const [emailInput, setEmailInput] = useState('');
             const [passwordInput, setPasswordInput] = useState('');
             const [isRegisterMode, setIsRegisterMode] = useState(false);
             const [authError, setAuthError] = useState('');
             const [activeTab, setActiveTab] = useState('dashboard');
-            const [status] = useState('Dados Locais');
-            const [medications, setMedications] = useState(() => readScopedJSON('app_med_medications', () => DEFAULT_MEDICATIONS.map(item => ({ ...item }))));
+                        const [medications, setMedications] = useState(() => DEFAULT_MEDICATIONS.map(item => ({ ...item })));
 
-            const [activeMedicationId, setActiveMedicationId] = useState(() => {
-                const savedId = readScopedText('app_med_active_medication_id', '1');
-                return Number(savedId) || 1;
-            });
+            const [activeMedicationId, setActiveMedicationId] = useState(1);
 
             const syncData = (updatedMedsOrUpdater) => {
                 setMedications(previousMeds => {
-                    const updatedMeds = typeof updatedMedsOrUpdater === 'function'
+                    return typeof updatedMedsOrUpdater === 'function'
                         ? updatedMedsOrUpdater(previousMeds)
                         : updatedMedsOrUpdater;
-                    writeScopedJSON('app_med_medications', updatedMeds, user?.uid);
-                    return updatedMeds;
                 });
             };
 
@@ -346,9 +371,9 @@ const auth = firebase.auth();
             const [medicationFormData, setMedicationFormData] = useState({ id: null, name: '', estoqueInicial: '' });
             const [historyPeriod, setHistoryPeriod] = useState({ start: '', end: '' });
             const [purchasePeriod, setPurchasePeriod] = useState({ start: '', end: '' });
-            const [agendaDayCount, setAgendaDayCount] = useState(() => Number(readScopedText('app_med_agenda_day_count', '90')) || 90);
+            const [agendaDayCount, setAgendaDayCount] = useState(90);
             const [agendaPeriod, setAgendaPeriod] = useState({ start: '', end: '' });
-            const [agendaEndLimits, setAgendaEndLimits] = useState(() => readScopedJSON('app_med_agenda_end_limits', {}));
+            const [agendaEndLimits, setAgendaEndLimits] = useState({});
             const [showCopyModal, setShowCopyModal] = useState(false);
             const [copyData, setCopyData] = useState({ medicationId: '', sourceDate: '', startDate: '', days: 1 });
             const [showCutModal, setShowCutModal] = useState(false);
@@ -358,7 +383,7 @@ const auth = firebase.auth();
             const [deleteData, setDeleteData] = useState({ startDate: '', endDate: '' });
             const [agendaDrag, setAgendaDrag] = useState({ active: false, sources: [], targetDate: '' });
             const emptyInventoryForm = { id: null, remedio: '', dosagem: '', marca: '', quantidade: '', validade: '', observacoes: '' };
-            const [inventoryItems, setInventoryItems] = useState(() => readScopedJSON('app_med_inventory_list', []));
+            const [inventoryItems, setInventoryItems] = useState([]);
             const [inventoryForm, setInventoryForm] = useState(emptyInventoryForm);
             const [showInventoryForm, setShowInventoryForm] = useState(false);
             const [selectedInventoryItem, setSelectedInventoryItem] = useState(null);
@@ -366,15 +391,12 @@ const auth = firebase.auth();
             const [inventorySortBy, setInventorySortBy] = useState('validade');
             const [inventorySortDir, setInventorySortDir] = useState('desc');
             const [reportFilters, setReportFilters] = useState({ medicationId: '', start: '', end: '' });
-            const isAndroidDevice = /Android/i.test(navigator.userAgent || '');
-            const folderBackupSupported = typeof window.showDirectoryPicker === 'function' && window.isSecureContext && 'indexedDB' in window;
-            const [backupDirectoryHandle, setBackupDirectoryHandle] = useState(null);
-            const [folderBackupStatus, setFolderBackupStatus] = useState(folderBackupSupported ? 'not-configured' : 'unsupported');
-            const [lastFolderBackupAt, setLastFolderBackupAt] = useState('');
-            const [internalBackupStatus, setInternalBackupStatus] = useState('loading');
-            const [lastInternalBackupAt, setLastInternalBackupAt] = useState('');
-            const [internalBackupReady, setInternalBackupReady] = useState(false);
 
+            const saveTimerRef = useRef(null);
+            const flushSaveRef = useRef(null);
+            const lastSavedRef = useRef({ meds: {}, settings: '' });
+            const unsubMedsRef = useRef(null);
+            const unsubSettingsRef = useRef(null);
             const keyboardTimeoutRef = useRef(null);
             const fileInputRef = useRef(null);
             const todayRowRef = useRef(null);
@@ -383,9 +405,6 @@ const auth = firebase.auth();
             const agendaLongPressTriggeredRef = useRef(false);
             const agendaOriginDoubleTapRef = useRef({ key: '', time: 0 });
             const agendaScrollContainerRef = useRef(null);
-            const folderBackupTimerRef = useRef(null);
-            const folderBackupWriteChainRef = useRef(Promise.resolve());
-            const internalBackupTimerRef = useRef(null);
 
             // --- DATAS, BUSCAS E CÁLCULOS ---
                         const getTodayDateStr = () => {
@@ -419,7 +438,6 @@ const auth = firebase.auth();
 
             const selectMedication = (id) => {
                 setActiveMedicationId(id);
-                writeScopedText('app_med_active_medication_id', String(id), user?.uid);
             };
 
             const isValidDateStr = (dateStr) => {
@@ -948,7 +966,6 @@ const auth = firebase.auth();
 
             const syncInventoryList = (items) => {
                 setInventoryItems(items);
-                writeScopedJSON('app_med_inventory_list', items, user?.uid);
             };
 
             const resetInventoryForm = () => {
@@ -1080,9 +1097,7 @@ const auth = firebase.auth();
                     app: 'DoseCerta',
                     exportedAt: new Date().toISOString(),
                     storageInfo: {
-                        primary: 'localStorage',
-                        automaticInternalBackup: 'IndexedDB',
-                        selectedFolderCopy: Boolean(backupDirectoryHandle)
+                        primary: 'Firebase Firestore (dose-7a7af)'
                     },
                     activeMedicationId,
                     medications,
@@ -1095,121 +1110,6 @@ const auth = firebase.auth();
                 });
 
             const buildBackupJson = () => JSON.stringify(buildBackupData(), null, 2);
-            const getBackupDirectorySettingKey = () => `auto_backup_directory_${user?.uid || guestCacheSuffix}`;
-            const getInternalBackupSettingKey = () => `automatic_internal_backup_${user?.uid || guestCacheSuffix}`;
-            const hasValidPrimaryLocalData = (uid = null) => {
-                try {
-                    const raw = localStorage.getItem(scopedKey('app_med_medications', uid));
-                    if (!raw) return false;
-                    const parsed = JSON.parse(raw);
-                    return Array.isArray(parsed) && parsed.length > 0;
-                } catch (err) {
-                    return false;
-                }
-            };
-
-            const getDirectoryWritePermission = async (directoryHandle, requestIfNeeded = false) => {
-                if (!directoryHandle) return false;
-                if (typeof directoryHandle.queryPermission !== 'function') return true;
-                const options = { mode: 'readwrite' };
-                let permission = await directoryHandle.queryPermission(options);
-                if (permission === 'granted') return true;
-                if (requestIfNeeded && typeof directoryHandle.requestPermission === 'function') {
-                    permission = await directoryHandle.requestPermission(options);
-                }
-                return permission === 'granted';
-            };
-
-            const queueFolderBackupWrite = (directoryHandle, backupJson, notifyUser = false) => {
-                const writeTask = async () => {
-                    try {
-                        setFolderBackupStatus('saving');
-                        const fileHandle = await directoryHandle.getFileHandle(AUTO_BACKUP_FILE_NAME, { create: true });
-                        const writable = await fileHandle.createWritable();
-                        await writable.write(backupJson);
-                        await writable.close();
-                        const savedAt = new Date().toISOString();
-                        setLastFolderBackupAt(savedAt);
-                        setFolderBackupStatus('saved');
-                        if (notifyUser) showToast('Backup salvo na pasta selecionada!');
-                        return true;
-                    } catch (err) {
-                        console.error('Erro no backup automático em pasta:', err);
-                        setFolderBackupStatus(err?.name === 'NotAllowedError' ? 'permission-needed' : 'error');
-                        if (notifyUser) showToast('Não foi possível gravar na pasta selecionada.', 'error');
-                        return false;
-                    }
-                };
-
-                const queuedTask = folderBackupWriteChainRef.current
-                    .catch(() => false)
-                    .then(writeTask);
-                folderBackupWriteChainRef.current = queuedTask;
-                return queuedTask;
-            };
-
-            const saveFolderBackup = async ({ directoryHandle = backupDirectoryHandle, requestPermission = false, notifyUser = false } = {}) => {
-                if (!directoryHandle) {
-                    if (notifyUser) showToast('Selecione primeiro uma pasta de backup.', 'error');
-                    return false;
-                }
-                try {
-                    const granted = await getDirectoryWritePermission(directoryHandle, requestPermission);
-                    if (!granted) {
-                        setFolderBackupStatus('permission-needed');
-                        if (notifyUser) showToast('Autorize o acesso à pasta para continuar.', 'error');
-                        return false;
-                    }
-                    return queueFolderBackupWrite(directoryHandle, buildBackupJson(), notifyUser);
-                } catch (err) {
-                    console.error('Erro ao verificar a pasta de backup:', err);
-                    setFolderBackupStatus('error');
-                    if (notifyUser) showToast('Não foi possível acessar a pasta selecionada.', 'error');
-                    return false;
-                }
-            };
-
-            const handleSelectBackupDirectory = async () => {
-                if (!folderBackupSupported) {
-                    showToast('A seleção de pasta exige Chrome/Edge atualizado e o app aberto por HTTPS.', 'error');
-                    return;
-                }
-                try {
-                    const directoryHandle = await window.showDirectoryPicker({
-                        id: 'dosecerta-auto-backup',
-                        mode: 'readwrite'
-                    });
-                    const granted = await getDirectoryWritePermission(directoryHandle, true);
-                    if (!granted) {
-                        setFolderBackupStatus('permission-needed');
-                        showToast('A pasta foi selecionada, mas a gravação não foi autorizada.', 'error');
-                        return;
-                    }
-                    await writeBackupSetting(getBackupDirectorySettingKey(), directoryHandle);
-                    setBackupDirectoryHandle(directoryHandle);
-                    setFolderBackupStatus('ready');
-                    await saveFolderBackup({ directoryHandle, notifyUser: true });
-                } catch (err) {
-                    if (err?.name === 'AbortError') return;
-                    console.error('Erro ao selecionar pasta de backup:', err);
-                    setFolderBackupStatus('error');
-                    showToast('Não foi possível selecionar a pasta.', 'error');
-                }
-            };
-
-            const handleDisableFolderBackup = async () => {
-                try {
-                    await deleteBackupSetting(getBackupDirectorySettingKey());
-                } catch (err) {
-                    console.error('Erro ao remover configuração de backup:', err);
-                }
-                if (folderBackupTimerRef.current) clearTimeout(folderBackupTimerRef.current);
-                setBackupDirectoryHandle(null);
-                setLastFolderBackupAt('');
-                setFolderBackupStatus(folderBackupSupported ? 'not-configured' : 'unsupported');
-                showToast('Backup automático em pasta desativado.');
-            };
-
             const handleBackup = () => {
                 const data = buildBackupJson();
                 downloadTextFile(data, `backup_med_completo_${getTodayDateStr()}.json`, 'application/json;charset=utf-8');
@@ -1237,22 +1137,6 @@ const auth = firebase.auth();
                 }
                 if (data.activeMedicationId) {
                     setActiveMedicationId(Number(data.activeMedicationId));
-                }
-            };
-
-            const handleRestoreInternalBackup = async () => {
-                try {
-                    const savedSnapshot = await readBackupSetting(getInternalBackupSettingKey());
-                    if (!savedSnapshot?.data) {
-                        showToast('Ainda não existe uma cópia interna para restaurar.', 'error');
-                        return;
-                    }
-                    if (!confirm('Restaurar a cópia interna substituirá os dados atuais. Deseja continuar?')) return;
-                    applyBackupData(savedSnapshot.data);
-                    showToast('Cópia interna restaurada!', 'success');
-                } catch (err) {
-                    console.error('Erro ao restaurar cópia interna:', err);
-                    showToast('Não foi possível restaurar a cópia interna.', 'error');
                 }
             };
 
@@ -1653,7 +1537,12 @@ const auth = firebase.auth();
                 }
             };
 
-            const handleLogout = () => auth.signOut();
+            const handleLogout = async () => {
+                if (flushSaveRef.current) {
+                    await Promise.race([flushSaveRef.current(), new Promise(resolve => setTimeout(resolve, 3000))]);
+                }
+                auth.signOut();
+            };
 
             const handleSupply = () => {
                 const amount = sanitizePositiveNumber(supplyData.amount);
@@ -2253,173 +2142,199 @@ const auth = firebase.auth();
                 }
             };
 
-            // --- ARMAZENAMENTO LOCAL, FIREBASE AUTH, PWA E EFEITOS ---
+            // --- FIREBASE: AUTENTICAÇÃO E SINCRONIZAÇÃO COM O FIRESTORE ---
             useEffect(() => {
-                const loadLocalForUid = (uid = null) => {
-                    setMedications(readScopedJSON('app_med_medications', () => DEFAULT_MEDICATIONS.map(item => ({ ...item })), uid));
-                    setInventoryItems(readScopedJSON('app_med_inventory_list', [], uid));
-                    setAgendaEndLimits(readScopedJSON('app_med_agenda_end_limits', {}, uid));
-                    setAgendaDayCount(Number(readScopedText('app_med_agenda_day_count', '90', uid)) || 90);
-                    const savedId = readScopedText('app_med_active_medication_id', '1', uid);
-                    setActiveMedicationId(Number(savedId) || 1);
-                };
-                const unsub = auth.onAuthStateChanged(u => {
-                    setLocalDataReady(false);
+                const unsubAuth = auth.onAuthStateChanged(u => {
+                    if (unsubMedsRef.current) { unsubMedsRef.current(); unsubMedsRef.current = null; }
+                    if (unsubSettingsRef.current) { unsubSettingsRef.current(); unsubSettingsRef.current = null; }
+                    if (saveTimerRef.current) { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
+                    setCloudReady(false);
                     setUser(u);
-                    loadLocalForUid(u?.uid || null);
-                    setLocalDataReady(true);
+                    lastSavedRef.current = { meds: {}, settings: '' };
+
+                    if (!u) {
+                        setMedications(DEFAULT_MEDICATIONS.map(item => ({ ...item })));
+                        setInventoryItems([]);
+                        setAgendaEndLimits({});
+                        setAgendaDayCount(90);
+                        setActiveMedicationId(1);
+                        setAuthLoading(false);
+                        return;
+                    }
+
                     setAuthLoading(false);
+                    const uid = u.uid;
+                    const refs = cloudDocs(uid);
+                    let medsSnap = null;
+                    let settingsSnap = null;
+                    let finalized = false;
+
+                    const applyState = (medsList, settings) => {
+                        const nextMeds = (medsList && medsList.length ? medsList : DEFAULT_MEDICATIONS.map(item => ({ ...item })));
+                        const nextSettings = settings || {};
+                        lastSavedRef.current = {
+                            meds: Object.fromEntries(medsList.map(m => [String(m.id), stableStringify(m)])),
+                            settings: stableStringify(buildSettings(
+                                nextSettings.inventoryList || [],
+                                nextSettings.agendaEndLimits || {},
+                                Number(nextSettings.agendaDayCount) || 90,
+                                Number(nextSettings.activeMedicationId) || nextMeds[0].id
+                            ))
+                        };
+                        setMedications(nextMeds);
+                        setInventoryItems(Array.isArray(nextSettings.inventoryList) ? nextSettings.inventoryList : []);
+                        setAgendaEndLimits(nextSettings.agendaEndLimits && typeof nextSettings.agendaEndLimits === 'object' ? nextSettings.agendaEndLimits : {});
+                        setAgendaDayCount(Number(nextSettings.agendaDayCount) || 90);
+                        setActiveMedicationId(Number(nextSettings.activeMedicationId) || nextMeds[0].id);
+                    };
+
+                    const readRemote = () => {
+                        const medsList = medsSnap.docs
+                            .map(d => { const { updatedAt, ...med } = d.data(); return med; })
+                            .sort((a, b) => Number(a.id) - Number(b.id));
+                        const settings = settingsSnap.exists ? settingsSnap.data() : {};
+                        return { medsList, settings };
+                    };
+
+                    const tryFinalize = async () => {
+                        if (!medsSnap || !settingsSnap) return;
+                        if (auth.currentUser?.uid !== uid) return;
+
+                        if (!finalized) {
+                            const isEmpty = medsSnap.empty && !settingsSnap.exists;
+                            const fromCache = medsSnap.metadata.fromCache || settingsSnap.metadata.fromCache;
+                            if (isEmpty && fromCache) return; // aguarda a confirmação do servidor
+                            finalized = true;
+
+                            if (isEmpty) {
+                                // Primeiro acesso à nuvem: leva os dados antigos deste aparelho (se existirem) para o Firebase
+                                const legacy = await loadLegacyLocalData(uid);
+                                if (auth.currentUser?.uid !== uid) return;
+                                if (legacy) {
+                                    lastSavedRef.current = { meds: {}, settings: '' };
+                                    setMedications(legacy.medications);
+                                    setInventoryItems(legacy.inventoryList);
+                                    setAgendaEndLimits(legacy.agendaEndLimits);
+                                    setAgendaDayCount(legacy.agendaDayCount);
+                                    setActiveMedicationId(legacy.activeMedicationId);
+                                    setPendingMigrationToast(true);
+                                } else {
+                                    lastSavedRef.current = { meds: {}, settings: '' };
+                                    setMedications(DEFAULT_MEDICATIONS.map(item => ({ ...item })));
+                                    setInventoryItems([]);
+                                    setAgendaEndLimits({});
+                                    setAgendaDayCount(90);
+                                    setActiveMedicationId(1);
+                                }
+                            } else {
+                                const { medsList, settings } = readRemote();
+                                applyState(medsList, settings);
+                            }
+                            setCloudReady(true);
+                            return;
+                        }
+
+                        // Atualizações vindas de outro aparelho
+                        if (medsSnap.metadata.hasPendingWrites || settingsSnap.metadata.hasPendingWrites) return;
+                        if (saveTimerRef.current) return; // há alterações locais ainda não enviadas
+                        const { medsList, settings } = readRemote();
+                        const remoteMeds = Object.fromEntries(medsList.map(m => [String(m.id), stableStringify(m)]));
+                        const remoteSettings = stableStringify(buildSettings(
+                            settings.inventoryList || [],
+                            settings.agendaEndLimits || {},
+                            Number(settings.agendaDayCount) || 90,
+                            Number(settings.activeMedicationId) || (medsList[0]?.id || 1)
+                        ));
+                        const last = lastSavedRef.current;
+                        const sameMeds = stableStringify(remoteMeds) === stableStringify(last.meds);
+                        if (sameMeds && remoteSettings === last.settings) return;
+                        if (medsList.length === 0) return; // nunca esvazia a tela por um snapshot vazio
+                        applyState(medsList, settings);
+                    };
+
+                    unsubMedsRef.current = refs.meds.onSnapshot({ includeMetadataChanges: true }, snap => {
+                        medsSnap = snap;
+                        tryFinalize();
+                    }, err => {
+                        console.error('Erro ao ler medicamentos no Firestore:', err);
+                        setSyncState('error');
+                        setAuthError(err?.code === 'permission-denied' ? 'Sem permissão no Firestore. Publique as regras de segurança.' : '');
+                    });
+                    unsubSettingsRef.current = refs.settings.onSnapshot({ includeMetadataChanges: true }, snap => {
+                        settingsSnap = snap;
+                        tryFinalize();
+                    }, err => {
+                        console.error('Erro ao ler configurações no Firestore:', err);
+                        setSyncState('error');
+                    });
                 });
-                return () => unsub();
+                return () => {
+                    unsubAuth();
+                    if (unsubMedsRef.current) unsubMedsRef.current();
+                    if (unsubSettingsRef.current) unsubSettingsRef.current();
+                };
             }, []);
 
             useEffect(() => {
-                if (!localDataReady) return;
-                writeScopedJSON('app_med_medications', medications, user?.uid);
-            }, [medications, user, localDataReady]);
+                if (!pendingMigrationToast || !cloudReady) return;
+                setPendingMigrationToast(false);
+                showToast('Dados deste aparelho enviados para o Firebase!', 'success');
+            }, [pendingMigrationToast, cloudReady]);
 
             useEffect(() => {
-                if (!localDataReady) return;
-                writeScopedText('app_med_agenda_day_count', String(agendaDayCount), user?.uid);
-            }, [agendaDayCount, user, localDataReady]);
+                if (!user || cloudReady) { setSlowLoad(false); return; }
+                const timer = setTimeout(() => setSlowLoad(true), 8000);
+                return () => clearTimeout(timer);
+            }, [user, cloudReady]);
 
             useEffect(() => {
-                if (!localDataReady) return;
-                writeScopedJSON('app_med_inventory_list', inventoryItems, user?.uid);
-            }, [inventoryItems, user, localDataReady]);
-
-            useEffect(() => {
-                if (!localDataReady) return;
-                writeScopedJSON('app_med_agenda_end_limits', agendaEndLimits, user?.uid);
-            }, [agendaEndLimits, user, localDataReady]);
-
-            useEffect(() => {
-                if (!localDataReady) return;
-                writeScopedText('app_med_active_medication_id', String(activeMedicationId), user?.uid);
-            }, [activeMedicationId, user, localDataReady]);
-
-            useEffect(() => {
-                if (!localDataReady || !('indexedDB' in window)) return;
-                let cancelled = false;
-                setInternalBackupReady(false);
-                setInternalBackupStatus('loading');
-
-                (async () => {
-                    try {
-                        const savedSnapshot = await readBackupSetting(getInternalBackupSettingKey());
-                        if (cancelled) return;
-                        if (savedSnapshot?.savedAt) setLastInternalBackupAt(savedSnapshot.savedAt);
-
-                        if (savedSnapshot?.data && !hasValidPrimaryLocalData(user?.uid || null)) {
-                            applyBackupData(savedSnapshot.data);
-                            showToast('Dados recuperados automaticamente da cópia interna!', 'success');
-                        }
-
-                        setInternalBackupStatus(savedSnapshot?.data ? 'saved' : 'waiting');
-                    } catch (err) {
-                        console.error('Erro ao carregar cópia interna:', err);
-                        if (!cancelled) setInternalBackupStatus('error');
-                    } finally {
-                        if (!cancelled) setInternalBackupReady(true);
-                    }
-                })();
-
-                return () => { cancelled = true; };
-            }, [user?.uid, localDataReady]);
-
-            useEffect(() => {
-                if (!localDataReady || !internalBackupReady || !('indexedDB' in window)) return;
-                if (internalBackupTimerRef.current) clearTimeout(internalBackupTimerRef.current);
-                setInternalBackupStatus('saving');
-                internalBackupTimerRef.current = setTimeout(async () => {
-                    const savedAt = new Date().toISOString();
-                    try {
-                        await writeBackupSetting(getInternalBackupSettingKey(), {
-                            savedAt,
-                            data: buildBackupData()
-                        });
-                        setLastInternalBackupAt(savedAt);
-                        setInternalBackupStatus('saved');
-                    } catch (err) {
-                        console.error('Erro ao salvar cópia interna:', err);
-                        setInternalBackupStatus('error');
-                    }
-                }, 500);
+                const goOnline = () => setIsOnline(true);
+                const goOffline = () => setIsOnline(false);
+                window.addEventListener('online', goOnline);
+                window.addEventListener('offline', goOffline);
                 return () => {
-                    if (internalBackupTimerRef.current) clearTimeout(internalBackupTimerRef.current);
+                    window.removeEventListener('online', goOnline);
+                    window.removeEventListener('offline', goOffline);
                 };
-            }, [medications, inventoryItems, agendaEndLimits, agendaDayCount, activeMedicationId, backupDirectoryHandle, localDataReady, internalBackupReady]);
+            }, []);
 
+            // Salva tudo no Firestore (com pequeno atraso para agrupar alterações seguidas)
             useEffect(() => {
-                if (!localDataReady) return;
-                let cancelled = false;
+                if (!cloudReady || !user) return;
+                const uid = user.uid;
 
-                if (!folderBackupSupported) {
-                    setBackupDirectoryHandle(null);
-                    setFolderBackupStatus('unsupported');
-                    return;
-                }
-
-                setBackupDirectoryHandle(null);
-                setLastFolderBackupAt('');
-                setFolderBackupStatus('loading');
-
-                (async () => {
+                const runSave = async () => {
+                    saveTimerRef.current = null;
+                    setSyncState('saving');
                     try {
-                        const savedHandle = await readBackupSetting(getBackupDirectorySettingKey());
-                        if (cancelled) return;
-                        if (!savedHandle) {
-                            setFolderBackupStatus('not-configured');
-                            return;
-                        }
-                        setBackupDirectoryHandle(savedHandle);
-                        const granted = await getDirectoryWritePermission(savedHandle, false);
-                        if (!cancelled) setFolderBackupStatus(granted ? 'ready' : 'permission-needed');
+                        await persistToCloud(uid, lastSavedRef, medications, buildSettings(inventoryItems, agendaEndLimits, agendaDayCount, activeMedicationId));
+                        setSyncState('saved');
                     } catch (err) {
-                        console.error('Erro ao recuperar pasta de backup:', err);
-                        if (!cancelled) setFolderBackupStatus('error');
+                        console.error('Erro ao salvar no Firestore:', err);
+                        setSyncState('error');
+                        showToast(err?.code === 'permission-denied' ? 'Sem permissão no Firestore. Verifique as regras.' : 'Não foi possível salvar no Firebase.', 'error');
                     }
-                })();
+                };
 
-                return () => { cancelled = true; };
-            }, [user?.uid, localDataReady]);
+                if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+                saveTimerRef.current = setTimeout(runSave, 500);
+                flushSaveRef.current = () => {
+                    if (!saveTimerRef.current) return Promise.resolve();
+                    clearTimeout(saveTimerRef.current);
+                    return runSave();
+                };
 
-            useEffect(() => {
-                if (!localDataReady || !backupDirectoryHandle || !folderBackupSupported) return;
-                if (folderBackupTimerRef.current) clearTimeout(folderBackupTimerRef.current);
-                folderBackupTimerRef.current = setTimeout(() => {
-                    saveFolderBackup({ directoryHandle: backupDirectoryHandle, requestPermission: false, notifyUser: false });
-                }, 700);
+                const handleVisibility = () => {
+                    if (document.visibilityState === 'hidden' && flushSaveRef.current) flushSaveRef.current();
+                };
+                const handlePageHide = () => { if (flushSaveRef.current) flushSaveRef.current(); };
+                window.addEventListener('pagehide', handlePageHide);
+                document.addEventListener('visibilitychange', handleVisibility);
                 return () => {
-                    if (folderBackupTimerRef.current) clearTimeout(folderBackupTimerRef.current);
+                    window.removeEventListener('pagehide', handlePageHide);
+                    document.removeEventListener('visibilitychange', handleVisibility);
                 };
-            }, [medications, inventoryItems, agendaEndLimits, agendaDayCount, activeMedicationId, backupDirectoryHandle, localDataReady]);
-
-            useEffect(() => {
-                if (!localDataReady) return;
-
-                const persistLocalSnapshot = () => {
-                    writeScopedJSON('app_med_medications', medications, user?.uid);
-                    writeScopedJSON('app_med_inventory_list', inventoryItems, user?.uid);
-                    writeScopedJSON('app_med_agenda_end_limits', agendaEndLimits, user?.uid);
-                    writeScopedText('app_med_agenda_day_count', String(agendaDayCount), user?.uid);
-                    writeScopedText('app_med_active_medication_id', String(activeMedicationId), user?.uid);
-                };
-
-                const handleVisibilityChange = () => {
-                    if (document.visibilityState === 'hidden') persistLocalSnapshot();
-                };
-
-                window.addEventListener('pagehide', persistLocalSnapshot);
-                window.addEventListener('beforeunload', persistLocalSnapshot);
-                document.addEventListener('visibilitychange', handleVisibilityChange);
-
-                return () => {
-                    window.removeEventListener('pagehide', persistLocalSnapshot);
-                    window.removeEventListener('beforeunload', persistLocalSnapshot);
-                    document.removeEventListener('visibilitychange', handleVisibilityChange);
-                };
-            }, [medications, inventoryItems, agendaEndLimits, agendaDayCount, activeMedicationId, user, localDataReady]);
+            }, [medications, inventoryItems, agendaEndLimits, agendaDayCount, activeMedicationId, user, cloudReady]);
 
             useEffect(() => {
                 if (!medications.some(m => m.id === activeMedicationId) && medications.length > 0) {
@@ -2483,44 +2398,21 @@ const auth = firebase.auth();
             }, []);
 
             // --- RENDERIZAÇÃO DA INTERFACE ---
-            const folderBackupStatusText = {
-                unsupported: 'Indisponível neste navegador ou fora de HTTPS',
-                loading: 'Verificando pasta salva...',
-                'not-configured': 'Nenhuma pasta selecionada',
-                'permission-needed': isAndroidDevice
-                    ? 'O Android exige nova autorização após fechar o app'
-                    : 'Toque em “Salvar agora” para autorizar novamente',
-                ready: isAndroidDevice
-                    ? 'Pasta autorizada durante esta sessão'
-                    : 'Pasta pronta para backup automático',
-                saving: 'Salvando backup...',
-                saved: lastFolderBackupAt
-                    ? `Último backup${isAndroidDevice ? ' nesta sessão' : ''}: ${new Date(lastFolderBackupAt).toLocaleString('pt-BR')}`
-                    : 'Backup automático atualizado',
-                error: 'Não foi possível acessar a pasta'
-            }[folderBackupStatus] || 'Nenhuma pasta selecionada';
-            const folderBackupStatusColor = ['ready', 'saving', 'saved'].includes(folderBackupStatus)
-                ? 'text-teal-600'
-                : folderBackupStatus === 'permission-needed'
-                    ? 'text-amber-600'
-                    : ['error', 'unsupported'].includes(folderBackupStatus)
-                        ? 'text-rose-500'
-                        : 'text-slate-400';
-            const internalBackupStatusText = {
-                loading: 'Verificando a cópia interna...',
-                waiting: 'Preparando a primeira cópia...',
-                saving: 'Atualizando a cópia interna...',
-                saved: lastInternalBackupAt
-                    ? `Protegido em ${new Date(lastInternalBackupAt).toLocaleString('pt-BR')}`
-                    : 'Cópia interna atualizada',
-                error: 'Não foi possível atualizar a cópia interna'
-            }[internalBackupStatus] || 'Cópia interna automática ativa';
+            const status = !isOnline ? 'Offline — sincroniza ao voltar'
+                : syncState === 'saving' ? 'Salvando no Firebase...'
+                : syncState === 'error' ? 'Erro ao sincronizar'
+                : 'Firebase • Nuvem';
 
-            if (authLoading) return (
+            if (authLoading || (user && !cloudReady)) return (
                 <div className="min-h-screen bg-gradient-to-br from-slate-800 to-slate-900 flex flex-col items-center justify-center p-6 text-center animate-fade">
                     <h1 className="text-5xl font-black italic tracking-tighter text-white mb-8">DOSECERTA</h1>
                     <img src={APP_ICON_URL} className="w-28 h-28 mx-auto object-contain p-2 drop-shadow-xl animate-pulse" alt="Ícone do DoseCerta" />
                     <div className="mt-8 w-10 h-10 border-4 border-teal-400 border-t-transparent rounded-full animate-spin"></div>
+                    {user && slowLoad && (
+                        <p className="mt-6 text-[10px] font-bold text-amber-300 leading-relaxed max-w-xs">
+                            {authError || (isOnline ? 'Carregando seus dados do Firebase...' : 'Sem internet. Conecte-se para carregar seus dados.')}
+                        </p>
+                    )}
                     <p className="mt-10 text-[10px] font-bold text-white/60 leading-relaxed">
                         © 2026 Kaio Adriel<br />
                         Todos os direitos reservados
@@ -2684,55 +2576,6 @@ const auth = firebase.auth();
                                 <div className="flex space-x-3 mt-2">
                                     <button onClick={handleBackup} className="flex-1 py-4 bg-white/90 border border-slate-200 text-slate-600 rounded-2xl text-[10px] font-black uppercase flex items-center justify-center shadow-sm hover:bg-slate-50 active:scale-95 transition-all"><span className="mr-2 text-violet-500"><IconDownload /></span> Backup</button>
                                     <button onClick={() => fileInputRef.current.click()} className="flex-1 py-4 bg-white/90 border border-slate-200 text-slate-600 rounded-2xl text-[10px] font-black uppercase flex items-center justify-center shadow-sm hover:bg-slate-50 active:scale-95 transition-all"><span className="mr-2 text-teal-500"><IconUpload /></span> Restaurar</button>
-                                </div>
-                                <div className="glass-card p-4 rounded-3xl mt-3 space-y-3">
-                                    <div className="bg-teal-50/80 border border-teal-100 rounded-2xl p-3">
-                                        <div className="flex items-center justify-between gap-3">
-                                            <div className="min-w-0">
-                                                <h3 className="text-[9px] font-black uppercase tracking-widest text-teal-700">Cópia interna automática</h3>
-                                                <p className={`text-[8px] font-bold mt-1 leading-relaxed ${internalBackupStatus === 'error' ? 'text-rose-500' : 'text-teal-600'}`}>{internalBackupStatusText}</p>
-                                            </div>
-                                            <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${internalBackupStatus === 'error' ? 'bg-rose-400' : internalBackupStatus === 'saving' || internalBackupStatus === 'loading' ? 'bg-amber-400' : 'bg-teal-500'}`}></span>
-                                        </div>
-                                        <p className="text-[8px] text-slate-400 font-bold leading-relaxed mt-2">
-                                            Salva no armazenamento interno do navegador e não pede nova autorização quando o app é reaberto.
-                                        </p>
-                                        <button disabled={!lastInternalBackupAt} onClick={handleRestoreInternalBackup} className={`w-full mt-2 py-2.5 rounded-xl text-[8px] font-black uppercase transition-all ${lastInternalBackupAt ? 'bg-white text-teal-700 border border-teal-100 active:scale-95' : 'bg-slate-100 text-slate-300'}`}>
-                                            Restaurar cópia interna
-                                        </button>
-                                    </div>
-                                    <div className="border-t border-slate-200/70 pt-3"></div>
-                                    <div className="flex items-start justify-between gap-3">
-                                        <div>
-                                            <h3 className="text-[9px] font-black uppercase tracking-widest text-slate-500">{isAndroidDevice ? 'Backup em pasta — sessão atual' : 'Backup automático em pasta'}</h3>
-                                            <p className={`text-[9px] font-bold mt-1 leading-relaxed ${folderBackupStatusColor}`}>{folderBackupStatusText}</p>
-                                        </div>
-                                        <span className={`mt-1 h-2.5 w-2.5 rounded-full shrink-0 ${['ready', 'saving', 'saved'].includes(folderBackupStatus) ? 'bg-teal-500' : folderBackupStatus === 'permission-needed' ? 'bg-amber-400' : 'bg-slate-300'}`}></span>
-                                    </div>
-                                    {backupDirectoryHandle && (
-                                        <div className="bg-white/80 border border-slate-100 rounded-2xl px-3 py-2">
-                                            <p className="text-[8px] font-black uppercase text-slate-400">Pasta selecionada</p>
-                                            <p className="text-[10px] font-black text-slate-600 truncate">{backupDirectoryHandle.name}</p>
-                                        </div>
-                                    )}
-                                    <div className={`grid gap-2 ${backupDirectoryHandle ? 'grid-cols-2' : 'grid-cols-1'}`}>
-                                        <button onClick={handleSelectBackupDirectory} className="py-3.5 bg-white border border-slate-200 text-slate-600 rounded-2xl text-[9px] font-black uppercase shadow-sm active:scale-95 transition-all">
-                                            {backupDirectoryHandle ? 'Trocar pasta' : 'Selecionar pasta'}
-                                        </button>
-                                        {backupDirectoryHandle && (
-                                            <button onClick={() => saveFolderBackup({ requestPermission: true, notifyUser: true })} className="py-3.5 bg-teal-50 border border-teal-100 text-teal-700 rounded-2xl text-[9px] font-black uppercase shadow-sm active:scale-95 transition-all">
-                                                Salvar agora
-                                            </button>
-                                        )}
-                                    </div>
-                                    {backupDirectoryHandle && (
-                                        <button onClick={handleDisableFolderBackup} className="w-full text-[8px] font-black uppercase text-rose-400 py-1">Desativar pasta selecionada</button>
-                                    )}
-                                    <p className="text-[8px] leading-relaxed text-slate-400 font-bold text-center">
-                                        {isAndroidDevice
-                                            ? `No Android, o arquivo “${AUTO_BACKUP_FILE_NAME}” é atualizado automaticamente enquanto o app permanece aberto. Ao reabrir, o Chrome exige nova autorização. A cópia interna acima não depende dessa permissão.`
-                                            : `O arquivo “${AUTO_BACKUP_FILE_NAME}” será atualizado automaticamente após cada alteração. O backup manual continua disponível acima.`}
-                                    </p>
                                 </div>
                                 <div className="glass-card p-4 rounded-3xl mt-3 space-y-3">
                                     <h3 className="text-[9px] font-black uppercase tracking-widest text-slate-400 text-center">Filtro do Relatório</h3>
