@@ -108,6 +108,7 @@
     <script type="text/babel">
         const { useState, useEffect, useMemo, useRef } = React;
         const APP_ICON_URL = './icon-512.png';
+        const AGENDA_DEFAULT_DAYS = 60;
 
         // --- Leitura única dos dados antigos (localStorage / IndexedDB) apenas para migrar ao Firebase ---
         const readLegacyInternalBackup = async (key) => {
@@ -574,12 +575,12 @@ const persistToCloud = async (uid, lastSavedRef, medications, settings) => {
             const ensureAgendaLimitForDate = (medicationId, dateStr) => {
                 if (!isValidDateStr(dateStr)) return;
                 const todayStr = getTodayDateStr();
-                const defaultLastDate = addDaysToDateStr(todayStr, 89);
+                const defaultLastDate = addDaysToDateStr(todayStr, AGENDA_DEFAULT_DAYS - 1);
                 setAgendaEndLimits(prev => {
                     const key = String(medicationId);
                     const currLimit = prev[key];
 
-                    // Não encurta a agenda quando uma dose é digitada dentro dos 90 dias padrão.
+                    // Não encurta a agenda quando uma dose é digitada dentro dos 60 dias padrão.
                     // Só salva limite quando precisa expandir além do padrão, ou quando já existe
                     // um limite menor definido manualmente pelo botão Excluir e a dose passa dele.
                     if (isValidDateStr(currLimit)) {
@@ -615,10 +616,12 @@ const persistToCloud = async (uid, lastSavedRef, medications, settings) => {
                 dateSet.add(addDaysToDateStr(todayStr, -2));
                 dateSet.add(addDaysToDateStr(todayStr, -1));
 
-                // Padrão: hoje + 89 dias seguintes = 90 cards futuros/atuais, salvo quando o usuário encurtar a lista pelo botão Excluir.
-                const defaultLastDate = addDaysToDateStr(todayStr, 89);
+                // Padrão: hoje + 59 dias seguintes = 60 cards (hoje e os próximos dias).
+                // O limite salvo só AMPLIA a agenda; nunca a reduz abaixo dos 60 dias, pois é uma data fixa
+                // e, com o passar do tempo, um limite antigo faria os cards futuros sumirem.
+                const defaultLastDate = addDaysToDateStr(todayStr, AGENDA_DEFAULT_DAYS - 1);
                 const savedEndLimit = isValidDateStr(agendaEndLimits[String(med.id)]) ? agendaEndLimits[String(med.id)] : '';
-                const baseLastDate = savedEndLimit || defaultLastDate;
+                const baseLastDate = savedEndLimit && savedEndLimit > defaultLastDate ? savedEndLimit : defaultLastDate;
                 let currBase = todayStr;
                 while (currBase <= baseLastDate) {
                     dateSet.add(currBase);
@@ -631,7 +634,7 @@ const persistToCloud = async (uid, lastSavedRef, medications, settings) => {
                     .map(log => log.data)
                     .sort();
                 const lastFutureDose = futureDoseDates[futureDoseDates.length - 1];
-                if (!savedEndLimit && lastFutureDose && lastFutureDose > defaultLastDate) {
+                if (lastFutureDose && lastFutureDose > baseLastDate) {
                     let curr = todayStr;
                     while (curr <= lastFutureDose) {
                         dateSet.add(curr);
@@ -3040,7 +3043,7 @@ const persistToCloud = async (uid, lastSavedRef, medications, settings) => {
                                     </div>
                                     <button onClick={applyAgendaFilterToDelete} className="w-full py-3 rounded-2xl bg-slate-100 text-slate-500 text-[10px] font-black uppercase">Limpar Período</button>
                                     <p className="text-[10px] text-slate-400 font-bold leading-relaxed bg-slate-50 border border-slate-100 rounded-2xl p-3">
-                                        Apagar limpa doses e mantém as datas. Excluir remove somente os últimos cards depois da data final. Limpar Tudo remove doses futuras e volta ao padrão de 90 dias.
+                                        Apagar limpa doses e mantém as datas. Excluir remove somente os últimos cards depois da data final. Limpar Tudo remove doses futuras e volta ao padrão de 60 dias.
                                     </p>
                                 </div>
                                 {(() => {

@@ -1,0 +1,19 @@
+DoseCerta - versão 100% Firebase (projeto dose-7a7af)
+
+ANTES DE USAR (uma única vez, no Console do Firebase):
+1) Build > Firestore Database > Criar banco de dados (modo produção).
+2) Aba "Regras": cole o conteúdo de firestore.rules e clique em Publicar.
+3) Authentication já deve estar ativo (e-mail/senha e Google).
+
+PUBLICAR:
+Substitua index.html, manifest.json e service-worker.js no seu hospedagem.
+Mantenha icon-192.png e icon-512.png como já estão.
+
+MIGRAÇÃO:
+No primeiro login com a nova versão, se a nuvem estiver vazia, os dados que estavam
+guardados neste aparelho (armazenamento local ou cópia interna) são enviados ao Firebase.
+Abra a nova versão primeiro no aparelho que tem os dados.
+
+ESTRUTURA NO FIRESTORE:
+users/{uid}/medications/{idDoMedicamento}  -> nome, estoque, logs, reposições
+users/{uid}/data/settings                  -> estoque/lista de compras, limites da agenda, dias, medicamento ativo
